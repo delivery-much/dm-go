@@ -74,8 +74,6 @@ func TestMeterProviderOptionsAppliesCardinalityLimit(t *testing.T) {
 }
 
 func TestMeterProviderOptionsZeroDisablesCardinalityLimit(t *testing.T) {
-	t.Setenv("OTEL_GO_X_CARDINALITY_LIMIT", "")
-
 	const distinct = 10
 
 	points := collectCounterPoints(t, Config{MetricCardinalityLimit: Int(0)}, distinct)
@@ -90,14 +88,13 @@ func TestMeterProviderOptionsZeroDisablesCardinalityLimit(t *testing.T) {
 }
 
 func TestMeterProviderOptionsNilKeepsSDKDefault(t *testing.T) {
-	// The SDK reads this env var when no explicit limit is configured; a nil
-	// field must leave that behavior untouched.
-	t.Setenv("OTEL_GO_X_CARDINALITY_LIMIT", "2")
+	// A nil field must leave the SDK default limit in place.
+	const sdkDefault = 2000
 
-	points := collectCounterPoints(t, Config{}, 10)
+	points := collectCounterPoints(t, Config{}, sdkDefault+10)
 
-	if len(points) > 2 {
-		t.Fatalf("expected SDK env var limit of 2 to apply, got %d data points", len(points))
+	if len(points) > sdkDefault {
+		t.Fatalf("expected SDK default limit of %d to apply, got %d data points", sdkDefault, len(points))
 	}
 
 	if !hasOverflowPoint(points) {

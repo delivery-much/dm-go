@@ -282,7 +282,7 @@ func newMeterProvider(ctx context.Context, cfg Config, res *resource.Resource) (
 
 // meterProviderOptions returns the reader-independent MeterProvider options
 // derived from cfg. A nil MetricCardinalityLimit leaves the SDK default in
-// place (including the OTEL_GO_X_CARDINALITY_LIMIT env var).
+// place.
 func meterProviderOptions(cfg Config, res *resource.Resource) []metric.Option {
 	opts := []metric.Option{metric.WithResource(res)}
 

@@ -83,9 +83,9 @@ type Config struct {
 	// MetricCardinalityLimit caps the number of distinct attribute sets
 	// collected per metric instrument in a single collect cycle. Once reached,
 	// new attribute sets are aggregated into a single overflow series tagged
-	// otel.metric.overflow=true. When nil, the SDK default applies (2000, or
-	// the OTEL_GO_X_CARDINALITY_LIMIT env var). 0 or a negative value disables
-	// the limit. Use the Int helper: MetricCardinalityLimit: telemetry.Int(0).
+	// otel.metric.overflow=true. When nil, the SDK default applies (2000).
+	// 0 or a negative value disables the limit. Use the Int helper:
+	// MetricCardinalityLimit: telemetry.Int(0).
 	MetricCardinalityLimit *int
 
 	// BatchTimeout is the maximum time before a trace batch is exported. Defaults to 10s.
