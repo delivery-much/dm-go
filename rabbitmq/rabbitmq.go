@@ -82,8 +82,9 @@ const ReconnectForever = math.MaxInt
 type Option func(*options)
 
 type options struct {
-	recovery    *amqp.Recovery
-	middlewares []Middleware
+	recovery      *amqp.Recovery
+	reconnectWhen func() bool
+	middlewares   []Middleware
 }
 
 func defaultOptions() *options {
@@ -117,6 +118,51 @@ func WithReconnection(maxRetries int, interval time.Duration) Option {
 	}
 }
 
+// WithReconnectionWhen makes the reconnection conditional: enabled is called every time the
+// connection (or one of its channels) is lost, and the client only tries to reconnect when it
+// returns true. Use it to turn the reconnection on and off at runtime, for example from a
+// feature toggle, without restarting the service.
+//
+// When enabled returns false the client stays closed for good, as with WithoutReconnection:
+// Ping returns an error, consumers stop and a later true is not noticed. The number of attempts
+// and the interval still come from WithReconnection (or the defaults), and the option has no
+// effect together with WithoutReconnection.
+func WithReconnectionWhen(enabled func() bool) Option {
+	return func(o *options) {
+		o.reconnectWhen = enabled
+	}
+}
+
+// conditionalRecovery asks enabled, at the moment the connection or a channel is lost,
+// whether the recovery given by next should run.
+type conditionalRecovery struct {
+	enabled func() bool
+	next    amqp.ConnectionRecovery
+}
+
+func (r *conditionalRecovery) OnConnectionClose(conn *amqp.Connection, err *amqp.Error) {
+	if r.enabled() {
+		r.next.OnConnectionClose(conn, err)
+		return
+	}
+
+	logger.NoCTX().Warnw("RabbitMQ reconnection is disabled, the connection stays closed")
+	if conn != nil {
+		// The connection is already closed, so this only records the intent to
+		// close, which keeps anything else from reconnecting it later.
+		_ = conn.Close()
+	}
+}
+
+func (r *conditionalRecovery) OnChannelClose(ch *amqp.Channel, err *amqp.Error) {
+	if r.enabled() {
+		r.next.OnChannelClose(ch, err)
+		return
+	}
+
+	logger.NoCTX().Warnw("RabbitMQ reconnection is disabled, the channel stays closed")
+}
+
 // WithMiddlewares registers middlewares applied to every consumer created by Subscribe.
 // They run before the middlewares given in ConsumerConfig.Middlewares.
 func WithMiddlewares(mws ...Middleware) Option {
@@ -148,6 +194,13 @@ func New(amqpURI, projectName string, opts ...Option) (RabbitMQ, error) {
 	o := defaultOptions()
 	for _, opt := range opts {
 		opt(o)
+	}
+
+	if o.recovery != nil && o.reconnectWhen != nil {
+		o.recovery.ConnectionRecovery = &conditionalRecovery{
+			enabled: o.reconnectWhen,
+			next:    &amqp.DefaultConnectionRecovery{},
+		}
 	}
 
 	c := &Client{middlewares: o.middlewares}

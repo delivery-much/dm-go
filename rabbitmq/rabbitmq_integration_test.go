@@ -727,3 +727,68 @@ func TestIntegrationDeferAckLeavesMessageToTheHandler(t *testing.T) {
 		return queueMessageCount(t, uri, cfg.QueueName) == 0
 	}, 5*time.Second, 50*time.Millisecond, "acked message must leave the queue")
 }
+
+func TestIntegrationReconnectionWhenDisabledStaysClosed(t *testing.T) {
+	uri := brokerURI(t)
+	mgmt := managementURL(t)
+
+	connName := fmt.Sprintf("dm-go-reconnect-when-off-test-%d", time.Now().UnixNano())
+	client, err := New(uri, connName,
+		WithReconnection(10, 100*time.Millisecond),
+		WithReconnectionWhen(func() bool { return false }),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+	require.NoError(t, client.Ping())
+
+	dropConnection(t, mgmt, connName)
+
+	require.Eventually(t, func() bool { return client.Ping() != nil }, 5*time.Second, 50*time.Millisecond,
+		"the connection must be reported as closed after the drop")
+	// Long enough for several reconnection attempts, had they not been disabled.
+	time.Sleep(2 * time.Second)
+	assert.Error(t, client.Ping(), "the client must not reconnect while the condition is false")
+}
+
+func TestIntegrationReconnectionWhenEnabledRecovers(t *testing.T) {
+	uri := brokerURI(t)
+	mgmt := managementURL(t)
+
+	connName := fmt.Sprintf("dm-go-reconnect-when-on-test-%d", time.Now().UnixNano())
+	client, err := New(uri, connName,
+		WithReconnection(10, 100*time.Millisecond),
+		WithReconnectionWhen(func() bool { return true }),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+
+	cfg := ConsumerConfig{
+		ExchangeName: "dm-go-test-reconnect-when-exchange",
+		ExchangeType: "topic",
+		QueueName:    "dm-go-test-reconnect-when-queue",
+		BindingKey:   "dm-go.reconnect-when",
+		ConsumerName: "dm-go-test-reconnect-when-consumer",
+	}
+	received := make(chan *Message, 100)
+	require.NoError(t, client.Subscribe(cfg, func(ctx context.Context, msg *Message) error {
+		received <- msg
+		return nil
+	}))
+	defer cleanupTopology(t, uri, cfg)
+
+	dropConnection(t, mgmt, connName)
+
+	// Publish may fail while the client is reconnecting, so keep trying until a message
+	// published through the recovered connection reaches the recovered consumer.
+	require.Eventually(t, func() bool {
+		if err := client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte("after")}); err != nil {
+			return false
+		}
+		select {
+		case <-received:
+			return true
+		case <-time.After(time.Second):
+			return false
+		}
+	}, 30*time.Second, 500*time.Millisecond, "client did not recover publish and consume after the connection drop")
+}

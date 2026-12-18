@@ -718,6 +718,16 @@ client, err := rabbitmq.New(uri, "my-service", rabbitmq.WithReconnection(rabbitm
 client, err := rabbitmq.New(uri, "my-service", rabbitmq.WithoutReconnection())
 ```
 
+`WithReconnectionWhen` makes the reconnection conditional: the function is called every time the connection is lost and the client only reconnects when it returns true, so the behaviour can be switched at runtime (for example from a feature toggle). When it returns false the client stays closed, as with `WithoutReconnection`.
+
+```go
+// decide at each connection loss; a single attempt when enabled
+client, err := rabbitmq.New(uri, "my-service",
+    rabbitmq.WithReconnection(1, time.Second),
+    rabbitmq.WithReconnectionWhen(func() bool { return featuretoggle.IsEnabled("RABBITMQ_RECONNECT", false) }),
+)
+```
+
 **Integration tests:** the `rabbitmq` package has integration tests that run only when a broker is available. `docker compose up -d rabbitmq` starts one with the management plugin, then:
 
 ```bash
