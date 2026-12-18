@@ -643,6 +643,34 @@ err = client.Subscribe(rabbitmq.ConsumerConfig{
 })
 ```
 
+**Deferred ack:** a manual-ack handler that returns `rabbitmq.ErrDeferAck` keeps the message: the library neither acks nor nacks it, and the handler must call `msg.Delivery.Ack` or `msg.Delivery.Nack` later. Use it to buffer messages and settle them after a batch is processed. It is not a failure, so nothing is logged and the consumer span is not marked as error; the span covers only the hand-off. The handler `ctx` is cancelled when the handler returns, so keep `context.WithoutCancel(ctx)` for the deferred work. Held messages count against `Consume.PrefetchCount`.
+
+```go
+err = client.Subscribe(rabbitmq.ConsumerConfig{
+    // ...
+    Consume: rabbitmq.ConsumeOptions{ManualAck: true},
+}, func(ctx context.Context, msg *rabbitmq.Message) error {
+    buffer.Add(context.WithoutCancel(ctx), msg.Delivery) // acked or nacked when the batch is flushed
+    return rabbitmq.ErrDeferAck
+})
+```
+
+**Queues without a consumer:** `DeclareQueue` declares the exchange and the queue and binds them, without consuming. Use it for a retry queue that holds rejected messages for a TTL and then dead-letters them back to the main exchange. It takes the same `ConsumerConfig` and uses only its topology fields.
+
+```go
+err = client.DeclareQueue(rabbitmq.ConsumerConfig{
+    ExchangeName: "orders.retry",
+    ExchangeType: "topic",
+    QueueName:    "orders.created.retry",
+    BindingKey:   "orders.created",
+    Queue: rabbitmq.QueueOptions{Args: rabbitmq.Table{
+        "x-dead-letter-exchange":    "orders",
+        "x-dead-letter-routing-key": "orders.created",
+        "x-message-ttl":             int32(30000),
+    }},
+})
+```
+
 `ExchangeOptions`, `QueueOptions` and `ConsumeOptions` expose the remaining AMQP flags (auto-delete, exclusive, internal, no-wait, no-local and arguments). Exchanges and queues are durable by default; set `Durable: rabbitmq.NotDurable` on either option to declare them transient.
 
 **Middlewares:** a `rabbitmq.Middleware` wraps a `SubscribeHandler`, so it can replace the context (log fields), inspect the delivery and observe the handler result (metrics). Client-level middlewares from `WithMiddlewares` run first, then the consumer's `Middlewares`, in the order given. Middlewares already run inside the consumer span (see Tracing), so `telemetry.SetAttributes(ctx, ...)` from a middleware enriches it.
@@ -688,6 +716,16 @@ client, err := rabbitmq.New(uri, "my-service", rabbitmq.WithReconnection(rabbitm
 
 // legacy behaviour: no reconnection
 client, err := rabbitmq.New(uri, "my-service", rabbitmq.WithoutReconnection())
+```
+
+`WithReconnectionWhen` makes the reconnection conditional: the function is called every time the connection is lost and the client only reconnects when it returns true, so the behaviour can be switched at runtime (for example from a feature toggle). When it returns false the client stays closed, as with `WithoutReconnection`.
+
+```go
+// decide at each connection loss; a single attempt when enabled
+client, err := rabbitmq.New(uri, "my-service",
+    rabbitmq.WithReconnection(1, time.Second),
+    rabbitmq.WithReconnectionWhen(func() bool { return featuretoggle.IsEnabled("RABBITMQ_RECONNECT", false) }),
+)
 ```
 
 **Integration tests:** the `rabbitmq` package has integration tests that run only when a broker is available. `docker compose up -d rabbitmq` starts one with the management plugin, then:

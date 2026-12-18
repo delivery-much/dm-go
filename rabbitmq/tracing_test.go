@@ -188,6 +188,20 @@ func TestHandleDeliveryRecordsHandlerError(t *testing.T) {
 	assert.Equal(t, "exception", stub.Events[0].Name)
 }
 
+func TestHandleDeliveryDoesNotRecordErrDeferAck(t *testing.T) {
+	exp := installTestTracer(t)
+
+	handleDelivery(amqp.Delivery{Acknowledger: &fakeAcknowledger{}}, consumer{
+		queue:     "deferred.q",
+		manualAck: true,
+		handler:   func(ctx context.Context, msg *Message) error { return ErrDeferAck },
+	})
+
+	stub := spanNamed(t, exp.GetSpans(), "process deferred.q")
+	assert.Equal(t, codes.Unset, stub.Status.Code, "a deferred ack is not a failure")
+	assert.Empty(t, stub.Events)
+}
+
 func TestHandleDeliveryRecordsHandlerPanicAndRePanics(t *testing.T) {
 	exp := installTestTracer(t)
 

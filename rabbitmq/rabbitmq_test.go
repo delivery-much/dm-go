@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -155,6 +156,42 @@ func TestWithoutReconnection(t *testing.T) {
 	assert.Nil(t, o.recovery)
 }
 
+func TestWithReconnectionWhen(t *testing.T) {
+	o := defaultOptions()
+	WithReconnectionWhen(func() bool { return true })(o)
+
+	require.NotNil(t, o.reconnectWhen)
+	assert.True(t, o.reconnectWhen())
+	require.NotNil(t, o.recovery, "the option must not change the reconnection parameters")
+	assert.Equal(t, DefaultReconnectMaxRetries, o.recovery.ReconnectionConfig.MaxRetryCount)
+}
+
+// fakeRecovery records the recoveries delegated to it.
+type fakeRecovery struct {
+	connections, channels int
+}
+
+func (f *fakeRecovery) OnConnectionClose(*amqp.Connection, *amqp.Error) { f.connections++ }
+func (f *fakeRecovery) OnChannelClose(*amqp.Channel, *amqp.Error)       { f.channels++ }
+
+func TestConditionalRecoveryAsksOnEveryClose(t *testing.T) {
+	enabled := false
+	next := &fakeRecovery{}
+	r := &conditionalRecovery{enabled: func() bool { return enabled }, next: next}
+
+	r.OnConnectionClose(nil, amqp.ErrClosed)
+	r.OnChannelClose(nil, amqp.ErrClosed)
+	assert.Zero(t, next.connections, "a disabled reconnection must not recover the connection")
+	assert.Zero(t, next.channels, "a disabled reconnection must not recover the channel")
+
+	// The condition is read again at each close, so a change made at runtime is honoured.
+	enabled = true
+	r.OnConnectionClose(nil, amqp.ErrClosed)
+	r.OnChannelClose(nil, amqp.ErrClosed)
+	assert.Equal(t, 1, next.connections)
+	assert.Equal(t, 1, next.channels)
+}
+
 func TestNewUnreachableBrokerWithOptions(t *testing.T) {
 	client, err := New("amqp://guest:guest@127.0.0.1:1/", "dm-go-test", WithReconnection(2, time.Millisecond))
 
@@ -174,6 +211,14 @@ func TestSubscribeNilConnection(t *testing.T) {
 	client := &Client{}
 
 	err := client.Subscribe(ConsumerConfig{}, func(ctx context.Context, msg *Message) error { return nil })
+
+	assert.ErrorIs(t, err, amqp.ErrClosed)
+}
+
+func TestDeclareQueueNilConnection(t *testing.T) {
+	client := &Client{}
+
+	err := client.DeclareQueue(ConsumerConfig{})
 
 	assert.ErrorIs(t, err, amqp.ErrClosed)
 }
@@ -295,6 +340,40 @@ func TestHandleDeliveryManualAckRejectsOnOtherError(t *testing.T) {
 	assert.Empty(t, ack.acks)
 	assert.Equal(t, []uint64{9}, ack.nacks)
 	assert.Equal(t, []bool{false}, ack.requeue)
+}
+
+func TestHandleDeliveryManualAckDefersOnErrDeferAck(t *testing.T) {
+	ack := &fakeAcknowledger{}
+	var held amqp.Delivery
+
+	handleDelivery(amqp.Delivery{Acknowledger: ack, DeliveryTag: 10}, consumer{
+		manualAck: true,
+		handler: func(ctx context.Context, msg *Message) error {
+			held = msg.Delivery
+			return ErrDeferAck
+		},
+	})
+
+	assert.Empty(t, ack.acks, "the library must not ack a deferred message")
+	assert.Empty(t, ack.nacks, "the library must not nack a deferred message")
+
+	// The handler still owns a usable delivery and settles it later.
+	require.NoError(t, held.Ack(false))
+	assert.Equal(t, []uint64{10}, ack.acks)
+}
+
+func TestHandleDeliveryManualAckDefersOnWrappedErrDeferAck(t *testing.T) {
+	ack := &fakeAcknowledger{}
+
+	handleDelivery(amqp.Delivery{Acknowledger: ack, DeliveryTag: 11}, consumer{
+		manualAck: true,
+		handler: func(ctx context.Context, msg *Message) error {
+			return fmt.Errorf("buffered: %w", ErrDeferAck)
+		},
+	})
+
+	assert.Empty(t, ack.acks)
+	assert.Empty(t, ack.nacks)
 }
 
 func TestHandleDeliveryManualAckSurvivesAckError(t *testing.T) {
