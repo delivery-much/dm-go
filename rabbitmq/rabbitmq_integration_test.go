@@ -584,3 +584,146 @@ func TestIntegrationDefaultTopologyIsDurable(t *testing.T) {
 	require.Error(t, err, "re-declare with durable=false must be refused for the durable queue")
 	assert.Contains(t, err.Error(), "PRECONDITION_FAILED")
 }
+
+func TestIntegrationDeclareQueueDeclaresWithoutConsuming(t *testing.T) {
+	uri := brokerURI(t)
+
+	client, err := New(uri, "dm-go-integration-test")
+	require.NoError(t, err)
+	defer client.Close()
+
+	cfg := ConsumerConfig{
+		ExchangeName: "dm-go-test-declare-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-declare-queue",
+		BindingKey:   "dm-go.declare",
+	}
+	require.NoError(t, client.DeclareQueue(cfg))
+	defer cleanupTopology(t, uri, cfg)
+
+	require.NoError(t, client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte("kept")}))
+
+	// Nobody consumes the queue, so the message routed through the binding stays in it.
+	require.Eventually(t, func() bool {
+		return queueMessageCount(t, uri, cfg.QueueName) == 1
+	}, 5*time.Second, 50*time.Millisecond, "published message must stay in the declared queue")
+
+	conn, err := amqp.Dial(uri)
+	require.NoError(t, err)
+	defer conn.Close()
+	ch, err := conn.Channel()
+	require.NoError(t, err)
+	defer ch.Close()
+	q, err := ch.QueueDeclarePassive(cfg.QueueName, true, false, false, false, nil)
+	require.NoError(t, err)
+	assert.Equal(t, 0, q.Consumers, "DeclareQueue must not register a consumer")
+}
+
+func TestIntegrationDeclareQueueRetryTopologyRedeliversAfterTTL(t *testing.T) {
+	uri := brokerURI(t)
+
+	client, err := New(uri, "dm-go-integration-test")
+	require.NoError(t, err)
+	defer client.Close()
+
+	const key = "dm-go.retry"
+	retry := ConsumerConfig{
+		ExchangeName: "dm-go-test-retry-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-retry-queue",
+		BindingKey:   key,
+		Queue: QueueOptions{Args: Table{
+			"x-dead-letter-exchange":    "dm-go-test-retry-main-exchange",
+			"x-dead-letter-routing-key": key,
+			"x-message-ttl":             int32(200),
+		}},
+	}
+	main := ConsumerConfig{
+		ExchangeName: "dm-go-test-retry-main-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-retry-main-queue",
+		BindingKey:   key,
+		ConsumerName: "dm-go-test-retry-main-consumer",
+		Consume:      ConsumeOptions{ManualAck: true},
+		Queue: QueueOptions{Args: Table{
+			"x-dead-letter-exchange":    retry.ExchangeName,
+			"x-dead-letter-routing-key": key,
+		}},
+	}
+
+	require.NoError(t, client.DeclareQueue(retry))
+	defer cleanupTopology(t, uri, retry)
+
+	// The first delivery is rejected, so it is dead-lettered to the retry queue, waits for the
+	// TTL there and comes back to the main queue, where the second delivery is acked.
+	deliveries := make(chan int, 10)
+	attempts := 0
+	err = client.Subscribe(main, func(ctx context.Context, msg *Message) error {
+		attempts++
+		deliveries <- attempts
+		if attempts == 1 {
+			return errors.New("fail once")
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	defer cleanupTopology(t, uri, main)
+
+	require.NoError(t, client.Publish(context.Background(), main.ExchangeName, key, Publishing{Body: []byte("retry me")}))
+
+	assert.Equal(t, 1, waitFor(t, deliveries, "first delivery"))
+	assert.Equal(t, 2, waitFor(t, deliveries, "delivery after the retry TTL"))
+}
+
+func TestIntegrationDeferAckLeavesMessageToTheHandler(t *testing.T) {
+	uri := brokerURI(t)
+
+	client, err := New(uri, "dm-go-integration-test")
+	require.NoError(t, err)
+
+	cfg := ConsumerConfig{
+		ExchangeName: "dm-go-test-defer-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-defer-queue",
+		BindingKey:   "dm-go.defer",
+		ConsumerName: "dm-go-test-defer-consumer",
+		Consume:      ConsumeOptions{ManualAck: true},
+	}
+	held := make(chan amqp.Delivery, 10)
+	err = client.Subscribe(cfg, func(ctx context.Context, msg *Message) error {
+		held <- msg.Delivery
+		return ErrDeferAck
+	})
+	require.NoError(t, err)
+	defer cleanupTopology(t, uri, cfg)
+
+	require.NoError(t, client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte("first")}))
+	first := waitFor(t, held, "first delivery")
+	assert.Equal(t, "first", string(first.Body))
+
+	// The library did not settle the message: closing the connection makes the broker put the
+	// still unacked message back in the queue.
+	client.Close()
+	require.Eventually(t, func() bool {
+		return queueMessageCount(t, uri, cfg.QueueName) == 1
+	}, 5*time.Second, 50*time.Millisecond, "deferred message must still be unacked when the handler returns")
+
+	// A new consumer receives it again and the ack made later by the handler removes it.
+	client, err = New(uri, "dm-go-integration-test")
+	require.NoError(t, err)
+	defer client.Close()
+	err = client.Subscribe(cfg, func(ctx context.Context, msg *Message) error {
+		held <- msg.Delivery
+		return ErrDeferAck
+	})
+	require.NoError(t, err)
+
+	second := waitFor(t, held, "redelivery")
+	assert.True(t, second.Redelivered)
+	require.NoError(t, second.Ack(false), "the handler acks the delivery after it returned")
+
+	client.Close()
+	require.Eventually(t, func() bool {
+		return queueMessageCount(t, uri, cfg.QueueName) == 0
+	}, 5*time.Second, 50*time.Millisecond, "acked message must leave the queue")
+}

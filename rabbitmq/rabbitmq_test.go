@@ -3,6 +3,7 @@ package rabbitmq
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"sync"
 	"testing"
@@ -178,6 +179,14 @@ func TestSubscribeNilConnection(t *testing.T) {
 	assert.ErrorIs(t, err, amqp.ErrClosed)
 }
 
+func TestDeclareQueueNilConnection(t *testing.T) {
+	client := &Client{}
+
+	err := client.DeclareQueue(ConsumerConfig{})
+
+	assert.ErrorIs(t, err, amqp.ErrClosed)
+}
+
 func TestPingNilConnection(t *testing.T) {
 	client := &Client{}
 
@@ -295,6 +304,40 @@ func TestHandleDeliveryManualAckRejectsOnOtherError(t *testing.T) {
 	assert.Empty(t, ack.acks)
 	assert.Equal(t, []uint64{9}, ack.nacks)
 	assert.Equal(t, []bool{false}, ack.requeue)
+}
+
+func TestHandleDeliveryManualAckDefersOnErrDeferAck(t *testing.T) {
+	ack := &fakeAcknowledger{}
+	var held amqp.Delivery
+
+	handleDelivery(amqp.Delivery{Acknowledger: ack, DeliveryTag: 10}, consumer{
+		manualAck: true,
+		handler: func(ctx context.Context, msg *Message) error {
+			held = msg.Delivery
+			return ErrDeferAck
+		},
+	})
+
+	assert.Empty(t, ack.acks, "the library must not ack a deferred message")
+	assert.Empty(t, ack.nacks, "the library must not nack a deferred message")
+
+	// The handler still owns a usable delivery and settles it later.
+	require.NoError(t, held.Ack(false))
+	assert.Equal(t, []uint64{10}, ack.acks)
+}
+
+func TestHandleDeliveryManualAckDefersOnWrappedErrDeferAck(t *testing.T) {
+	ack := &fakeAcknowledger{}
+
+	handleDelivery(amqp.Delivery{Acknowledger: ack, DeliveryTag: 11}, consumer{
+		manualAck: true,
+		handler: func(ctx context.Context, msg *Message) error {
+			return fmt.Errorf("buffered: %w", ErrDeferAck)
+		},
+	})
+
+	assert.Empty(t, ack.acks)
+	assert.Empty(t, ack.nacks)
 }
 
 func TestHandleDeliveryManualAckSurvivesAckError(t *testing.T) {

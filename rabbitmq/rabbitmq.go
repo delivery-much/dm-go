@@ -46,12 +46,26 @@ func Requeue(err error) error {
 	return fmt.Errorf("%w: %w", ErrRequeue, err)
 }
 
+// ErrDeferAck is the sentinel error that tells a manual-ack consumer to neither ack nor nack
+// the message: the handler takes ownership of the delivery and must call msg.Delivery.Ack or
+// msg.Delivery.Nack itself later, for example after a batch of buffered messages is processed.
+//
+// It is not treated as a failure: nothing is logged and the consumer span is not marked as
+// error. The span ends when the handler returns, so it covers only the hand-off of the message,
+// not the deferred processing. The handler ctx is also cancelled at that point; use
+// context.WithoutCancel(ctx) to keep its trace and log fields for the deferred work.
+//
+// Unacked messages count against Consume.PrefetchCount, so the prefetch must be zero (unlimited)
+// or at least the number of messages the handler holds before acking.
+var ErrDeferAck = errors.New("rabbitmq: ack deferred to the handler")
+
 // RabbitMQ represents the functions to connect, publish and subscribe in RabbitMQ
 type RabbitMQ interface {
 	Close()
 	Ping() error
 	Publish(ctx context.Context, exchange, routingKey string, msg Publishing) error
 	Subscribe(cg ConsumerConfig, subHandler SubscribeHandler) error
+	DeclareQueue(cg ConsumerConfig) error
 }
 
 // Default reconnection parameters, applied when the client is created without WithReconnection.
@@ -241,40 +255,9 @@ func (c *Client) Subscribe(cg ConsumerConfig, subHandler SubscribeHandler) error
 		return fmt.Errorf("Failed to open a channel: %s", err)
 	}
 
-	err = ch.ExchangeDeclare(
-		cg.ExchangeName,              // name of the exchange
-		cg.ExchangeType,              // type
-		durable(cg.Exchange.Durable), // durable
-		cg.Exchange.AutoDelete,       // delete when complete
-		cg.Exchange.Internal,         // internal
-		cg.Exchange.NoWait,           // noWait
-		cg.Exchange.Args,             // arguments
-	)
+	queue, err := declareTopology(ch, cg)
 	if err != nil {
-		return fmt.Errorf("Failed to register an Exchange: %s", err)
-	}
-
-	queue, err := ch.QueueDeclare(
-		cg.QueueName,              // name of the queue
-		durable(cg.Queue.Durable), // durable
-		cg.Queue.AutoDelete,       // delete when usused
-		cg.Queue.Exclusive,        // exclusive
-		cg.Queue.NoWait,           // noWait
-		cg.Queue.Args,             // arguments
-	)
-	if err != nil {
-		return fmt.Errorf("Failed to register an Queue: %s", err)
-	}
-
-	err = ch.QueueBind(
-		queue.Name,      // name of the queue
-		cg.BindingKey,   // bindingKey
-		cg.ExchangeName, // sourceExchange
-		false,           // noWait
-		nil,             // arguments
-	)
-	if err != nil {
-		return fmt.Errorf("Queue Bind: %s", err)
+		return err
 	}
 
 	if cg.Consume.PrefetchCount > 0 {
@@ -310,6 +293,80 @@ func (c *Client) Subscribe(cg ConsumerConfig, subHandler SubscribeHandler) error
 		queue:     cg.QueueName,
 	})
 	return nil
+}
+
+// DeclareQueue declares the exchange and the queue of cg and binds them, without consuming.
+// Use it for queues that no service consumes, such as a retry queue that holds messages for
+// "x-message-ttl" and then dead-letters them back to the main exchange.
+//
+// Only the topology fields of cg are used (ExchangeName, ExchangeType, QueueName, BindingKey,
+// Exchange and Queue); ConsumerName, Consume, Middlewares and HandlerTimeout are ignored.
+// The declaration runs on a channel that is closed before returning. Prefer durable queues
+// (the default): the re-declaration of a transient one after a reconnection is not guaranteed.
+func (c *Client) DeclareQueue(cg ConsumerConfig) error {
+	if c.conn == nil {
+		return amqp.ErrClosed
+	}
+
+	ch, err := c.conn.Channel()
+	if err != nil {
+		return fmt.Errorf("Failed to open a channel: %s", err)
+	}
+	// The declaration error is the one worth returning. After a failed declare the broker has
+	// already closed the channel, so Close would only report that again.
+	defer func() { _ = ch.Close() }()
+
+	if _, err := declareTopology(ch, cg); err != nil {
+		return err
+	}
+
+	logger.NoCTX().Infow("RabbitMQ queue declared",
+		"exchange", cg.ExchangeName,
+		"queue", cg.QueueName,
+		"routing_key", cg.BindingKey,
+	)
+	return nil
+}
+
+// declareTopology declares the exchange and the queue of cg on ch and binds them.
+func declareTopology(ch *amqp.Channel, cg ConsumerConfig) (amqp.Queue, error) {
+	err := ch.ExchangeDeclare(
+		cg.ExchangeName,              // name of the exchange
+		cg.ExchangeType,              // type
+		durable(cg.Exchange.Durable), // durable
+		cg.Exchange.AutoDelete,       // delete when complete
+		cg.Exchange.Internal,         // internal
+		cg.Exchange.NoWait,           // noWait
+		cg.Exchange.Args,             // arguments
+	)
+	if err != nil {
+		return amqp.Queue{}, fmt.Errorf("Failed to register an Exchange: %s", err)
+	}
+
+	queue, err := ch.QueueDeclare(
+		cg.QueueName,              // name of the queue
+		durable(cg.Queue.Durable), // durable
+		cg.Queue.AutoDelete,       // delete when usused
+		cg.Queue.Exclusive,        // exclusive
+		cg.Queue.NoWait,           // noWait
+		cg.Queue.Args,             // arguments
+	)
+	if err != nil {
+		return amqp.Queue{}, fmt.Errorf("Failed to register an Queue: %s", err)
+	}
+
+	err = ch.QueueBind(
+		queue.Name,      // name of the queue
+		cg.BindingKey,   // bindingKey
+		cg.ExchangeName, // sourceExchange
+		false,           // noWait
+		nil,             // arguments
+	)
+	if err != nil {
+		return amqp.Queue{}, fmt.Errorf("Queue Bind: %s", err)
+	}
+
+	return queue, nil
 }
 
 // chain wraps handler with the client-level and then the consumer-level middlewares,
@@ -443,6 +500,12 @@ func handleDelivery(d amqp.Delivery, c consumer) {
 		Delivery: d,
 		Body:     d.Body,
 	})
+	if errors.Is(err, ErrDeferAck) {
+		// The handler owns the delivery from here on and acks or nacks it later.
+		// It is not a failure, so the span must not record it.
+		err = nil
+		return
+	}
 	if !c.manualAck {
 		return
 	}
