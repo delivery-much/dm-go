@@ -491,3 +491,200 @@ func TestWithReconnectionForever(t *testing.T) {
 	assert.Equal(t, math.MaxInt, o.recovery.ReconnectionConfig.MaxRetryCount)
 	assert.Greater(t, ReconnectForever, 0, "the driver only enables recovery for a positive retry count")
 }
+
+func TestSessionSettlesWhileItIsLive(t *testing.T) {
+	ack := &fakeAcknowledger{}
+	s := &session{acker: ack}
+
+	require.NoError(t, s.Ack(1, false))
+	require.NoError(t, s.Nack(2, false, true))
+	require.NoError(t, s.Reject(3, false))
+
+	assert.Equal(t, []uint64{1}, ack.acks)
+	assert.Equal(t, []uint64{2, 3}, ack.nacks)
+}
+
+func TestSessionRefusesToSettleAfterItEnded(t *testing.T) {
+	ack := &fakeAcknowledger{}
+	s := &session{acker: ack}
+	s.ended.Store(true)
+
+	assert.ErrorIs(t, s.Ack(1, false), ErrStaleDelivery)
+	assert.ErrorIs(t, s.Nack(2, false, true), ErrStaleDelivery)
+	assert.ErrorIs(t, s.Reject(3, false), ErrStaleDelivery)
+
+	assert.Empty(t, ack.acks, "a tag of a lost channel must never reach the broker")
+	assert.Empty(t, ack.nacks, "a tag of a lost channel must never reach the broker")
+}
+
+func TestConsumeLoopDiscardsBufferedDeliveriesOfAnEndedSession(t *testing.T) {
+	tests := []struct {
+		name      string
+		manualAck bool
+		wantCalls int
+	}{
+		{name: "manual ack: the broker delivers them again", manualAck: true, wantCalls: 0},
+		{name: "auto ack: the buffered copy is the only one", manualAck: false, wantCalls: 2},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ack := &fakeAcknowledger{}
+			s := &session{acker: ack}
+			s.ended.Store(true)
+
+			deliveries := make(chan amqp.Delivery, 2)
+			deliveries <- amqp.Delivery{Acknowledger: ack, DeliveryTag: 1}
+			deliveries <- amqp.Delivery{Acknowledger: ack, DeliveryTag: 2}
+			close(deliveries)
+
+			var calls int
+			consumeLoop(deliveries, consumer{
+				manualAck: tt.manualAck,
+				session:   s,
+				handler: func(ctx context.Context, msg *Message) error {
+					calls++
+					return nil
+				},
+			})
+
+			assert.Equal(t, tt.wantCalls, calls)
+			assert.Empty(t, ack.acks)
+		})
+	}
+}
+
+// A handler that defers the ack holds the delivery past the loss of its channel. By the time it
+// settles, the tag names another message on the recovered channel.
+func TestConsumeLoopDeferredAckIsRefusedAfterTheSessionEnded(t *testing.T) {
+	ack := &fakeAcknowledger{}
+	s := &session{acker: ack}
+
+	deliveries := make(chan amqp.Delivery, 2)
+	deliveries <- amqp.Delivery{Acknowledger: ack, DeliveryTag: 1}
+	deliveries <- amqp.Delivery{Acknowledger: ack, DeliveryTag: 2}
+	close(deliveries)
+
+	var held []amqp.Delivery
+	consumeLoop(deliveries, consumer{
+		manualAck: true,
+		session:   s,
+		handler: func(ctx context.Context, msg *Message) error {
+			held = append(held, msg.Delivery)
+			return ErrDeferAck
+		},
+	})
+	require.Len(t, held, 2)
+
+	require.NoError(t, held[0].Ack(false), "a delivery of a live session is settled")
+	s.ended.Store(true)
+	assert.ErrorIs(t, held[1].Ack(false), ErrStaleDelivery)
+	assert.ErrorIs(t, held[1].Nack(false, false), ErrStaleDelivery)
+
+	assert.Equal(t, []uint64{1}, ack.acks)
+	assert.Empty(t, ack.nacks)
+}
+
+// orderRecovery records whether the session was already ended when the recovery was delegated.
+type orderRecovery struct {
+	session        *session
+	endedOnConn    bool
+	endedOnChannel bool
+}
+
+func (o *orderRecovery) OnConnectionClose(*amqp.Connection, *amqp.Error) {
+	o.endedOnConn = o.session.ended.Load()
+}
+
+func (o *orderRecovery) OnChannelClose(*amqp.Channel, *amqp.Error) {
+	o.endedOnChannel = o.session.ended.Load()
+}
+
+func TestSessionRecoveryEndsSessionsBeforeTheDriverRecovers(t *testing.T) {
+	t.Run("connection lost: every session ends", func(t *testing.T) {
+		c := &Client{}
+		first := &session{ch: &amqp.Channel{}}
+		second := &session{ch: &amqp.Channel{}}
+		c.addSession(first)
+		c.addSession(second)
+		next := &orderRecovery{session: first}
+		r := &sessionRecovery{client: c, next: next}
+
+		r.OnConnectionClose(nil, amqp.ErrClosed)
+
+		assert.True(t, next.endedOnConn, "the session must end before the driver reconnects")
+		assert.True(t, second.ended.Load())
+	})
+
+	t.Run("channel lost: only its session ends", func(t *testing.T) {
+		c := &Client{}
+		lost := &session{ch: &amqp.Channel{}}
+		other := &session{ch: &amqp.Channel{}}
+		c.addSession(lost)
+		c.addSession(other)
+		next := &orderRecovery{session: lost}
+		r := &sessionRecovery{client: c, next: next}
+
+		r.OnChannelClose(lost.ch, amqp.ErrClosed)
+
+		assert.True(t, next.endedOnChannel, "the session must end before the driver reopens the channel")
+		assert.False(t, other.ended.Load())
+		assert.True(t, c.hasSession(lost.ch), "the session stays registered until its channel is closed")
+	})
+
+	t.Run("channel without a consumer", func(t *testing.T) {
+		c := &Client{}
+		next := &fakeRecovery{}
+		r := &sessionRecovery{client: c, next: next}
+
+		r.OnChannelClose(&amqp.Channel{}, amqp.ErrClosed)
+
+		assert.Equal(t, 1, next.channels)
+	})
+}
+
+func TestConnStateAwaitOpen(t *testing.T) {
+	t.Run("open connection does not block", func(t *testing.T) {
+		assert.True(t, newConnState().awaitOpen())
+	})
+
+	t.Run("waits for the reconnection", func(t *testing.T) {
+		s := newConnState()
+		s.set(amqp.StateReconnecting)
+
+		open := make(chan bool, 1)
+		go func() { open <- s.awaitOpen() }()
+
+		select {
+		case <-open:
+			t.Fatal("awaitOpen returned while the connection was reconnecting")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		s.set(amqp.StateOpen)
+		assert.True(t, waitFor(t, open, "awaitOpen"))
+	})
+
+	t.Run("closed for good", func(t *testing.T) {
+		s := newConnState()
+		states := make(chan *amqp.StateChanged, 2)
+		states <- &amqp.StateChanged{From: amqp.StateOpen, To: amqp.StateReconnecting}
+		states <- &amqp.StateChanged{From: amqp.StateReconnecting, To: amqp.StateClosed}
+		close(states)
+
+		s.watch(states)
+
+		assert.False(t, s.awaitOpen())
+	})
+}
+
+func TestResubscribeStopsWhenTheClientIsClosed(t *testing.T) {
+	c := &Client{reconnect: &amqp.ReconnectionConfig{MaxRetryCount: 3}, state: newConnState()}
+	c.closing.Store(true)
+
+	s, msgs := c.resubscribe(ConsumerConfig{})
+
+	assert.Nil(t, s)
+	assert.Nil(t, msgs)
+	assert.False(t, c.consumerStopped.Load(), "closing the client is not a lost consumer")
+}
