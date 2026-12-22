@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
@@ -57,7 +59,20 @@ func Requeue(err error) error {
 //
 // Unacked messages count against Consume.PrefetchCount, so the prefetch must be zero (unlimited)
 // or at least the number of messages the handler holds before acking.
+//
+// A delivery held across the loss of its channel can no longer be settled, see ErrStaleDelivery.
 var ErrDeferAck = errors.New("rabbitmq: ack deferred to the handler")
+
+// ErrStaleDelivery is returned by msg.Delivery.Ack, Nack and Reject when the channel that
+// delivered the message was lost before the message was settled. The broker has already put the
+// message back in the queue and delivers it again, so nothing is sent: delivery tags restart
+// with every channel, and the old tag would settle a different message on the new one.
+var ErrStaleDelivery = errors.New("rabbitmq: delivery from a channel that was lost")
+
+// ErrConsumerStopped is returned by Ping when a consumer could not be registered again after
+// its channel was lost, while the connection itself is open. The consumer no longer receives
+// messages and only a new client brings it back.
+var ErrConsumerStopped = errors.New("rabbitmq: a consumer could not be recovered")
 
 // RabbitMQ represents the functions to connect, publish and subscribe in RabbitMQ
 type RabbitMQ interface {
@@ -163,6 +178,138 @@ func (r *conditionalRecovery) OnChannelClose(ch *amqp.Channel, err *amqp.Error) 
 	logger.NoCTX().Warnw("RabbitMQ reconnection is disabled, the channel stays closed")
 }
 
+// session is one consumer on one channel, from the registration until that channel is lost.
+// A consumer never outlives its channel: after a loss it is registered again on a new channel,
+// as a new session, so the deliveries and the delivery tags of two sessions never mix.
+//
+// It is the Acknowledger of the deliveries handed to the handler, and refuses to settle them
+// once the session has ended.
+type session struct {
+	ch    *amqp.Channel
+	acker amqp.Acknowledger
+	ended atomic.Bool
+}
+
+func (s *session) Ack(tag uint64, multiple bool) error {
+	if s.ended.Load() {
+		return ErrStaleDelivery
+	}
+	return s.acker.Ack(tag, multiple)
+}
+
+func (s *session) Nack(tag uint64, multiple, requeue bool) error {
+	if s.ended.Load() {
+		return ErrStaleDelivery
+	}
+	return s.acker.Nack(tag, multiple, requeue)
+}
+
+func (s *session) Reject(tag uint64, requeue bool) error {
+	if s.ended.Load() {
+		return ErrStaleDelivery
+	}
+	return s.acker.Reject(tag, requeue)
+}
+
+// sessionRecovery keeps the driver from recovering a consumer on the channel it was using.
+// The driver reopens the same channel object and feeds the same delivery channel, so a delivery
+// received before the loss could be settled after it, with a tag that by then names another
+// message.
+//
+// The sessions are ended as soon as the loss is reported, which is before the driver reopens
+// anything. Once the channels are open again the ones that had a consumer are closed instead of
+// re-subscribed, which ends their consume loops and makes the client subscribe on new channels.
+type sessionRecovery struct {
+	client   *Client
+	next     amqp.ConnectionRecovery
+	topology amqp.TopologyRecovery
+}
+
+func (r *sessionRecovery) OnConnectionClose(conn *amqp.Connection, err *amqp.Error) {
+	r.client.endSessions()
+	r.next.OnConnectionClose(conn, err)
+}
+
+func (r *sessionRecovery) OnChannelClose(ch *amqp.Channel, err *amqp.Error) {
+	r.client.endSession(ch)
+	r.next.OnChannelClose(ch, err)
+}
+
+func (r *sessionRecovery) RecoverTopology(conn *amqp.Connection, channels []*amqp.Channel) ([]amqp.TopologyRecoveryEntity, error) {
+	var consumers, others []*amqp.Channel
+	for _, ch := range channels {
+		if r.client.hasSession(ch) {
+			consumers = append(consumers, ch)
+		} else {
+			others = append(others, ch)
+		}
+	}
+
+	var skipped []amqp.TopologyRecoveryEntity
+	if len(others) > 0 {
+		var err error
+		skipped, err = r.topology.RecoverTopology(conn, others)
+		if err != nil {
+			// The driver drops the connection and tries again, with the same channels.
+			return skipped, err
+		}
+	}
+
+	for _, ch := range consumers {
+		r.client.discardSession(ch)
+	}
+	return skipped, nil
+}
+
+// connState follows the connection lifecycle reported by the driver, so that a consumer is only
+// registered again once the connection is usable.
+type connState struct {
+	mu           sync.Mutex
+	cond         *sync.Cond
+	reconnecting bool
+	closed       bool
+}
+
+func newConnState() *connState {
+	s := &connState{}
+	s.cond = sync.NewCond(&s.mu)
+	return s
+}
+
+func (s *connState) watch(states <-chan *amqp.StateChanged) {
+	for sc := range states {
+		s.set(sc.To)
+	}
+	s.set(amqp.StateClosed)
+}
+
+func (s *connState) set(to amqp.LifeCycleState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	switch to {
+	case amqp.StateReconnecting:
+		s.reconnecting = true
+	case amqp.StateOpen:
+		s.reconnecting = false
+	case amqp.StateClosed:
+		s.closed = true
+	}
+	s.cond.Broadcast()
+}
+
+// awaitOpen blocks while the connection is reconnecting and reports whether it can be used.
+// It returns false when the connection is closed for good.
+func (s *connState) awaitOpen() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for s.reconnecting && !s.closed {
+		s.cond.Wait()
+	}
+	return !s.closed
+}
+
 // WithMiddlewares registers middlewares applied to every consumer created by Subscribe.
 // They run before the middlewares given in ConsumerConfig.Middlewares.
 func WithMiddlewares(mws ...Middleware) Option {
@@ -186,6 +333,75 @@ type Client struct {
 
 	mu        sync.Mutex
 	publishCh *amqp.Channel
+
+	// reconnect is nil when the reconnection is disabled. The fields below are only used with it.
+	reconnect *amqp.ReconnectionConfig
+	state     *connState
+	closing   atomic.Bool
+	// consumerStopped is set when a consumer could not be registered again, see ErrConsumerStopped.
+	consumerStopped atomic.Bool
+
+	sessionsMu sync.Mutex
+	sessions   map[*amqp.Channel]*session
+}
+
+func (c *Client) addSession(s *session) {
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
+
+	if c.sessions == nil {
+		c.sessions = make(map[*amqp.Channel]*session)
+	}
+	c.sessions[s.ch] = s
+}
+
+func (c *Client) hasSession(ch *amqp.Channel) bool {
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
+
+	_, ok := c.sessions[ch]
+	return ok
+}
+
+// endSession ends the session of ch, if it has one. The session stays registered until its
+// channel is closed by discardSession.
+func (c *Client) endSession(ch *amqp.Channel) {
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
+
+	if s, ok := c.sessions[ch]; ok {
+		s.ended.Store(true)
+	}
+}
+
+func (c *Client) endSessions() {
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
+
+	for _, s := range c.sessions {
+		s.ended.Store(true)
+	}
+}
+
+// discardSession ends the session of ch and closes the channel, which closes the delivery
+// channel of its consumer.
+//
+// The channel must be open: closing a channel that the driver still has to reopen would make
+// every later recovery of the connection fail on it. A closed one is left registered, and is
+// discarded after the driver reopens it.
+func (c *Client) discardSession(ch *amqp.Channel) {
+	c.endSession(ch)
+	if ch.IsClosed() {
+		return
+	}
+
+	c.sessionsMu.Lock()
+	delete(c.sessions, ch)
+	c.sessionsMu.Unlock()
+
+	if err := ch.Close(); err != nil {
+		logger.NoCTX().Warnw("RabbitMQ failed to close the channel of a lost consumer", "error", err.Error())
+	}
 }
 
 // New Connect and returns the AMQP Client that implements the AMQP interface.
@@ -196,14 +412,20 @@ func New(amqpURI, projectName string, opts ...Option) (RabbitMQ, error) {
 		opt(o)
 	}
 
-	if o.recovery != nil && o.reconnectWhen != nil {
-		o.recovery.ConnectionRecovery = &conditionalRecovery{
-			enabled: o.reconnectWhen,
-			next:    &amqp.DefaultConnectionRecovery{},
+	c := &Client{middlewares: o.middlewares}
+	if o.recovery != nil {
+		var next amqp.ConnectionRecovery = &amqp.DefaultConnectionRecovery{}
+		if o.reconnectWhen != nil {
+			next = &conditionalRecovery{enabled: o.reconnectWhen, next: next}
 		}
+		hooks := &sessionRecovery{client: c, next: next, topology: &amqp.DefaultTopologyRecovery{}}
+		o.recovery.ConnectionRecovery = hooks
+		o.recovery.TopologyRecovery = hooks
+
+		c.reconnect = o.recovery.ReconnectionConfig
+		c.state = newConnState()
 	}
 
-	c := &Client{middlewares: o.middlewares}
 	var err error
 	cfg := amqp.Config{
 		Properties: amqp.Table{
@@ -220,6 +442,10 @@ func New(amqpURI, projectName string, opts ...Option) (RabbitMQ, error) {
 		states := make(chan *amqp.StateChanged, 8)
 		c.conn.NotifyStateChange(states)
 		go logStateChanges(projectName, states)
+
+		lifecycle := make(chan *amqp.StateChanged, 8)
+		c.conn.NotifyStateChange(lifecycle)
+		go c.state.watch(lifecycle)
 	}
 	return c, nil
 }
@@ -303,19 +529,62 @@ func (c *Client) Subscribe(cg ConsumerConfig, subHandler SubscribeHandler) error
 		return amqp.ErrClosed
 	}
 
-	ch, err := c.conn.Channel()
-	if err != nil {
-		return fmt.Errorf("Failed to open a channel: %s", err)
-	}
-
-	queue, err := declareTopology(ch, cg)
+	s, msgs, err := c.openSession(cg)
 	if err != nil {
 		return err
 	}
 
+	logger.NoCTX().Infow("RabbitMQ consumer registered",
+		"exchange", cg.ExchangeName,
+		"queue", cg.QueueName,
+		"routing_key", cg.BindingKey,
+		"consumer_name", cg.ConsumerName,
+	)
+
+	go c.consume(cg, consumer{
+		handler:   chain(subHandler, c.middlewares, cg.Middlewares),
+		manualAck: cg.Consume.ManualAck,
+		timeout:   cg.HandlerTimeout,
+		queue:     cg.QueueName,
+		session:   s,
+	}, msgs)
+	return nil
+}
+
+// openSession opens a channel, declares the topology of cg on it and registers the consumer.
+func (c *Client) openSession(cg ConsumerConfig) (*session, <-chan amqp.Delivery, error) {
+	ch, err := c.conn.Channel()
+	if err != nil {
+		return nil, nil, fmt.Errorf("Failed to open a channel: %s", err)
+	}
+
+	s := &session{ch: ch, acker: ch}
+	if c.reconnect != nil {
+		// Registered before anything is declared, so a channel that the broker closes for a
+		// failed declaration is discarded after the driver reopens it.
+		c.addSession(s)
+	}
+
+	msgs, err := subscribe(ch, cg)
+	if err != nil {
+		if c.reconnect != nil {
+			c.discardSession(ch)
+		}
+		return nil, nil, err
+	}
+	return s, msgs, nil
+}
+
+// subscribe declares the topology of cg on ch and registers the consumer.
+func subscribe(ch *amqp.Channel, cg ConsumerConfig) (<-chan amqp.Delivery, error) {
+	queue, err := declareTopology(ch, cg)
+	if err != nil {
+		return nil, err
+	}
+
 	if cg.Consume.PrefetchCount > 0 {
 		if err := ch.Qos(cg.Consume.PrefetchCount, 0, false); err != nil {
-			return fmt.Errorf("Failed to set prefetch count: %s", err)
+			return nil, fmt.Errorf("Failed to set prefetch count: %s", err)
 		}
 	}
 
@@ -329,23 +598,61 @@ func (c *Client) Subscribe(cg ConsumerConfig, subHandler SubscribeHandler) error
 		cg.Consume.Args,       // args
 	)
 	if err != nil {
-		return fmt.Errorf("Failed to register a consumer: %s", err)
+		return nil, fmt.Errorf("Failed to register a consumer: %s", err)
 	}
+	return msgs, nil
+}
 
-	logger.NoCTX().Infow("RabbitMQ consumer registered",
+// consume runs the consumer until it can no longer be recovered. Each time its channel is lost
+// the consume loop ends, and the consumer is registered again on a new channel.
+func (c *Client) consume(cg ConsumerConfig, cons consumer, msgs <-chan amqp.Delivery) {
+	for {
+		consumeLoop(msgs, cons)
+
+		if c.reconnect == nil {
+			return
+		}
+		cons.session, msgs = c.resubscribe(cg)
+		if cons.session == nil {
+			return
+		}
+	}
+}
+
+// resubscribe registers the consumer of cg again, on a new channel. A failure is retried with
+// the parameters of WithReconnection; a failure caused by the connection being down is not
+// counted, since the connection has its own recovery. It returns a nil session when the client
+// is closed or the attempts are exhausted.
+func (c *Client) resubscribe(cg ConsumerConfig) (*session, <-chan amqp.Delivery) {
+	fields := []any{
 		"exchange", cg.ExchangeName,
 		"queue", cg.QueueName,
 		"routing_key", cg.BindingKey,
 		"consumer_name", cg.ConsumerName,
-	)
+	}
 
-	go consumeLoop(msgs, consumer{
-		handler:   chain(subHandler, c.middlewares, cg.Middlewares),
-		manualAck: cg.Consume.ManualAck,
-		timeout:   cg.HandlerTimeout,
-		queue:     cg.QueueName,
-	})
-	return nil
+	for failures := 0; failures < c.reconnect.MaxRetryCount; {
+		if c.closing.Load() || !c.state.awaitOpen() || c.closing.Load() {
+			return nil, nil
+		}
+
+		s, msgs, err := c.openSession(cg)
+		if err == nil {
+			logger.NoCTX().Infow("RabbitMQ consumer recovered", fields...)
+			return s, msgs
+		}
+		if !c.conn.IsClosed() {
+			failures++
+		}
+		logger.NoCTX().Warnw("RabbitMQ failed to recover consumer", append(fields, "error", err.Error())...)
+
+		// Same pause as the driver takes between its reconnection attempts.
+		time.Sleep(c.reconnect.RetryInterval + time.Duration(rand.Intn(500))*time.Millisecond)
+	}
+
+	c.consumerStopped.Store(true)
+	logger.NoCTX().Errorw("RabbitMQ consumer stopped, it could not be recovered", fields...)
+	return nil, nil
 }
 
 // DeclareQueue declares the exchange and the queue of cg and binds them, without consuming.
@@ -489,6 +796,8 @@ func (c *Client) publishChannel() (*amqp.Channel, error) {
 
 // Close will close the publish channel and the connection.
 func (c *Client) Close() {
+	c.closing.Store(true)
+
 	c.mu.Lock()
 	if c.publishCh != nil {
 		c.publishCh.Close()
@@ -501,10 +810,14 @@ func (c *Client) Close() {
 	}
 }
 
-// Ping get the status of connection with RabbitMQ
+// Ping get the status of connection with RabbitMQ.
+// It also fails with ErrConsumerStopped when the connection is open but a consumer was lost.
 func (c *Client) Ping() error {
 	if c.conn == nil || c.conn.IsClosed() {
 		return amqp.ErrClosed
+	}
+	if c.consumerStopped.Load() {
+		return ErrConsumerStopped
 	}
 	return nil
 }
@@ -514,11 +827,31 @@ type consumer struct {
 	manualAck bool
 	timeout   time.Duration
 	queue     string
+	// session settles the deliveries of the loop. Nil leaves the Acknowledger they came with.
+	session *session
 }
 
 func consumeLoop(deliveries <-chan amqp.Delivery, c consumer) {
+	discarded := 0
 	for d := range deliveries {
+		if c.session != nil {
+			// A delivery still buffered when its channel was lost is back in the queue and will
+			// be delivered again, so handling it here would only duplicate the work. With
+			// auto-ack the broker has already dropped it, and this is the only copy.
+			if c.manualAck && c.session.ended.Load() {
+				discarded++
+				continue
+			}
+			d.Acknowledger = c.session
+		}
 		handleDelivery(d, c)
+	}
+
+	if discarded > 0 {
+		logger.NoCTX().Warnw("RabbitMQ discarded deliveries of a lost channel, the broker delivers them again",
+			"queue", c.queue,
+			"count", discarded,
+		)
 	}
 }
 

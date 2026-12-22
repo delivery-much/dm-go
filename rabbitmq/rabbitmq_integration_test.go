@@ -792,3 +792,114 @@ func TestIntegrationReconnectionWhenEnabledRecovers(t *testing.T) {
 		}
 	}, 30*time.Second, 500*time.Millisecond, "client did not recover publish and consume after the connection drop")
 }
+
+// Delivery tags restart with every channel, so a delivery held across a reconnection carries a
+// tag that names another message afterwards. Settling it must not reach the broker.
+func TestIntegrationReconnectRefusesToSettleDeliveriesOfTheLostChannel(t *testing.T) {
+	uri := brokerURI(t)
+	mgmt := managementURL(t)
+
+	const total = 20
+	connName := fmt.Sprintf("dm-go-reconnect-stale-test-%d", time.Now().UnixNano())
+	client, err := New(uri, connName, WithReconnection(10, 100*time.Millisecond))
+	require.NoError(t, err)
+	defer client.Close()
+
+	cfg := ConsumerConfig{
+		ExchangeName: "dm-go-test-reconnect-stale-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-reconnect-stale-queue",
+		BindingKey:   "dm-go.reconnect-stale",
+		ConsumerName: "dm-go-test-reconnect-stale-consumer",
+		Consume:      ConsumeOptions{ManualAck: true},
+	}
+	held := make(chan amqp.Delivery, 10*total)
+	require.NoError(t, client.Subscribe(cfg, func(ctx context.Context, msg *Message) error {
+		held <- msg.Delivery
+		return ErrDeferAck
+	}))
+	defer cleanupTopology(t, uri, cfg)
+
+	for i := 0; i < total; i++ {
+		require.NoError(t, client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte(fmt.Sprint(i))}))
+	}
+	var before []amqp.Delivery
+	for i := 0; i < total; i++ {
+		before = append(before, waitFor(t, held, "delivery before the connection drop"))
+	}
+
+	dropConnection(t, mgmt, connName)
+
+	// The broker put the unacked messages back in the queue, and the consumer registered on the
+	// new channel receives every one of them again.
+	redelivered := map[string]bool{}
+	for len(redelivered) < total {
+		select {
+		case d := <-held:
+			assert.True(t, d.Redelivered)
+			redelivered[string(d.Body)] = true
+		case <-time.After(30 * time.Second):
+			t.Fatalf("only %d of %d messages were delivered again after the connection drop", len(redelivered), total)
+		}
+	}
+
+	for _, d := range before {
+		assert.ErrorIs(t, d.Ack(false), ErrStaleDelivery)
+	}
+	assert.NoError(t, client.Ping())
+
+	// None of the old tags reached the broker: every message is still unacked, and goes back to
+	// the queue when the connection is closed.
+	client.Close()
+	require.Eventually(t, func() bool {
+		return queueMessageCount(t, uri, cfg.QueueName) == total
+	}, 5*time.Second, 50*time.Millisecond, "a stale ack must not settle a message of the new channel")
+}
+
+// A channel error closes only the channel, and the connection stays open. The consumer must be
+// registered again on a new channel, as it is after a connection drop.
+func TestIntegrationConsumerRecoversFromChannelError(t *testing.T) {
+	uri := brokerURI(t)
+
+	client, err := New(uri, "dm-go-integration-test", WithReconnection(10, 100*time.Millisecond))
+	require.NoError(t, err)
+	defer client.Close()
+
+	cfg := ConsumerConfig{
+		ExchangeName: "dm-go-test-channel-error-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-channel-error-queue",
+		BindingKey:   "dm-go.channel-error",
+		ConsumerName: "dm-go-test-channel-error-consumer",
+		Consume:      ConsumeOptions{ManualAck: true},
+	}
+	held := make(chan amqp.Delivery, 10)
+	require.NoError(t, client.Subscribe(cfg, func(ctx context.Context, msg *Message) error {
+		held <- msg.Delivery
+		return ErrDeferAck
+	}))
+	defer cleanupTopology(t, uri, cfg)
+
+	require.NoError(t, client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte("first")}))
+	first := waitFor(t, held, "first delivery")
+
+	// Acking the same tag twice makes the broker close the channel with PRECONDITION_FAILED.
+	require.NoError(t, first.Ack(false))
+	require.NoError(t, first.Ack(false))
+	require.Eventually(t, func() bool {
+		return errors.Is(first.Ack(false), ErrStaleDelivery)
+	}, 5*time.Second, 20*time.Millisecond, "the session must end when its channel is closed by the broker")
+
+	require.Eventually(t, func() bool {
+		if err := client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte("second")}); err != nil {
+			return false
+		}
+		select {
+		case d := <-held:
+			return string(d.Body) == "second" && d.Ack(false) == nil
+		case <-time.After(time.Second):
+			return false
+		}
+	}, 30*time.Second, 100*time.Millisecond, "the consumer must be registered again after the channel error")
+	assert.NoError(t, client.Ping())
+}
