@@ -903,3 +903,44 @@ func TestIntegrationConsumerRecoversFromChannelError(t *testing.T) {
 	}, 30*time.Second, 100*time.Millisecond, "the consumer must be registered again after the channel error")
 	assert.NoError(t, client.Ping())
 }
+
+// With the reconnection disabled a channel error is not recovered, so the consumer stops while
+// the connection stays open. Ping must report it.
+func TestIntegrationReconnectionWhenDisabledReportsStoppedConsumer(t *testing.T) {
+	uri := brokerURI(t)
+
+	client, err := New(uri, "dm-go-integration-test",
+		WithReconnection(10, 100*time.Millisecond),
+		WithReconnectionWhen(func() bool { return false }),
+	)
+	require.NoError(t, err)
+	defer client.Close()
+
+	cfg := ConsumerConfig{
+		ExchangeName: "dm-go-test-stopped-consumer-exchange",
+		ExchangeType: "direct",
+		QueueName:    "dm-go-test-stopped-consumer-queue",
+		BindingKey:   "dm-go.stopped-consumer",
+		ConsumerName: "dm-go-test-stopped-consumer-consumer",
+		Consume:      ConsumeOptions{ManualAck: true},
+	}
+	held := make(chan amqp.Delivery, 10)
+	require.NoError(t, client.Subscribe(cfg, func(ctx context.Context, msg *Message) error {
+		held <- msg.Delivery
+		return ErrDeferAck
+	}))
+	defer cleanupTopology(t, uri, cfg)
+
+	require.NoError(t, client.Publish(context.Background(), cfg.ExchangeName, cfg.BindingKey, Publishing{Body: []byte("first")}))
+	first := waitFor(t, held, "first delivery")
+	require.NoError(t, client.Ping())
+
+	// Acking the same tag twice makes the broker close the channel with PRECONDITION_FAILED.
+	require.NoError(t, first.Ack(false))
+	require.NoError(t, first.Ack(false))
+
+	require.Eventually(t, func() bool {
+		return errors.Is(client.Ping(), ErrConsumerStopped)
+	}, 5*time.Second, 20*time.Millisecond, "Ping must fail when a consumer stopped with the connection open")
+	assert.ErrorIs(t, first.Ack(false), ErrStaleDelivery)
+}
