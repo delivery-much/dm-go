@@ -686,5 +686,45 @@ func TestResubscribeStopsWhenTheClientIsClosed(t *testing.T) {
 
 	assert.Nil(t, s)
 	assert.Nil(t, msgs)
-	assert.False(t, c.consumerStopped.Load(), "closing the client is not a lost consumer")
+	assert.Zero(t, c.stoppedConsumers.Load(), "closing the client is not a lost consumer")
+}
+
+func TestConditionalRecoveryReportsChannelsLeftClosed(t *testing.T) {
+	enabled := false
+	var left []*amqp.Channel
+	r := &conditionalRecovery{
+		enabled:           func() bool { return enabled },
+		next:              &fakeRecovery{},
+		channelLeftClosed: func(ch *amqp.Channel) { left = append(left, ch) },
+	}
+	ch := &amqp.Channel{}
+
+	r.OnChannelClose(ch, amqp.ErrClosed)
+	assert.Equal(t, []*amqp.Channel{ch}, left)
+
+	enabled = true
+	r.OnChannelClose(ch, amqp.ErrClosed)
+	assert.Len(t, left, 1, "a recovered channel is not left closed")
+}
+
+func TestStopSessionMakesPingFail(t *testing.T) {
+	t.Run("channel of a consumer", func(t *testing.T) {
+		c := &Client{}
+		s := &session{ch: &amqp.Channel{}}
+		c.addSession(s)
+
+		c.stopSession(s.ch)
+		c.stopSession(s.ch)
+
+		assert.EqualValues(t, 1, c.stoppedConsumers.Load(), "a consumer is counted once")
+		assert.True(t, s.ended.Load())
+	})
+
+	t.Run("channel without a consumer", func(t *testing.T) {
+		c := &Client{}
+
+		c.stopSession(&amqp.Channel{})
+
+		assert.Zero(t, c.stoppedConsumers.Load())
+	})
 }

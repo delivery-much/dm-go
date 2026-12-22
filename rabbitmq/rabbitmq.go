@@ -69,9 +69,10 @@ var ErrDeferAck = errors.New("rabbitmq: ack deferred to the handler")
 // with every channel, and the old tag would settle a different message on the new one.
 var ErrStaleDelivery = errors.New("rabbitmq: delivery from a channel that was lost")
 
-// ErrConsumerStopped is returned by Ping when a consumer could not be registered again after
-// its channel was lost, while the connection itself is open. The consumer no longer receives
-// messages and only a new client brings it back.
+// ErrConsumerStopped is returned by Ping when a consumer lost its channel and was not registered
+// again, while the connection itself is open: either the attempts were exhausted, or the
+// reconnection was disabled by WithReconnectionWhen when the channel was lost. The consumer no
+// longer receives messages.
 var ErrConsumerStopped = errors.New("rabbitmq: a consumer could not be recovered")
 
 // RabbitMQ represents the functions to connect, publish and subscribe in RabbitMQ
@@ -153,6 +154,8 @@ func WithReconnectionWhen(enabled func() bool) Option {
 type conditionalRecovery struct {
 	enabled func() bool
 	next    amqp.ConnectionRecovery
+	// channelLeftClosed, when set, is told of every channel that is not recovered.
+	channelLeftClosed func(ch *amqp.Channel)
 }
 
 func (r *conditionalRecovery) OnConnectionClose(conn *amqp.Connection, err *amqp.Error) {
@@ -176,6 +179,9 @@ func (r *conditionalRecovery) OnChannelClose(ch *amqp.Channel, err *amqp.Error) 
 	}
 
 	logger.NoCTX().Warnw("RabbitMQ reconnection is disabled, the channel stays closed")
+	if r.channelLeftClosed != nil {
+		r.channelLeftClosed(ch)
+	}
 }
 
 // session is one consumer on one channel, from the registration until that channel is lost.
@@ -188,6 +194,8 @@ type session struct {
 	ch    *amqp.Channel
 	acker amqp.Acknowledger
 	ended atomic.Bool
+	// stopped is set when the channel was left closed because the reconnection was disabled.
+	stopped atomic.Bool
 }
 
 func (s *session) Ack(tag uint64, multiple bool) error {
@@ -338,8 +346,8 @@ type Client struct {
 	reconnect *amqp.ReconnectionConfig
 	state     *connState
 	closing   atomic.Bool
-	// consumerStopped is set when a consumer could not be registered again, see ErrConsumerStopped.
-	consumerStopped atomic.Bool
+	// stoppedConsumers counts the consumers that are not receiving messages, see ErrConsumerStopped.
+	stoppedConsumers atomic.Int32
 
 	sessionsMu sync.Mutex
 	sessions   map[*amqp.Channel]*session
@@ -383,6 +391,24 @@ func (c *Client) endSessions() {
 	}
 }
 
+// stopSession records that the consumer of ch, if it has one, stopped because its channel was
+// left closed. It is undone by discardSession if the channel is reopened by a later recovery of
+// the connection, since the consumer is then registered again.
+func (c *Client) stopSession(ch *amqp.Channel) {
+	c.sessionsMu.Lock()
+	defer c.sessionsMu.Unlock()
+
+	s, ok := c.sessions[ch]
+	if !ok {
+		return
+	}
+	s.ended.Store(true)
+	if s.stopped.CompareAndSwap(false, true) {
+		c.stoppedConsumers.Add(1)
+		logger.NoCTX().Errorw("RabbitMQ consumer stopped, its channel was lost while the reconnection is disabled")
+	}
+}
+
 // discardSession ends the session of ch and closes the channel, which closes the delivery
 // channel of its consumer.
 //
@@ -396,6 +422,9 @@ func (c *Client) discardSession(ch *amqp.Channel) {
 	}
 
 	c.sessionsMu.Lock()
+	if s, ok := c.sessions[ch]; ok && s.stopped.CompareAndSwap(true, false) {
+		c.stoppedConsumers.Add(-1)
+	}
 	delete(c.sessions, ch)
 	c.sessionsMu.Unlock()
 
@@ -416,7 +445,7 @@ func New(amqpURI, projectName string, opts ...Option) (RabbitMQ, error) {
 	if o.recovery != nil {
 		var next amqp.ConnectionRecovery = &amqp.DefaultConnectionRecovery{}
 		if o.reconnectWhen != nil {
-			next = &conditionalRecovery{enabled: o.reconnectWhen, next: next}
+			next = &conditionalRecovery{enabled: o.reconnectWhen, next: next, channelLeftClosed: c.stopSession}
 		}
 		hooks := &sessionRecovery{client: c, next: next, topology: &amqp.DefaultTopologyRecovery{}}
 		o.recovery.ConnectionRecovery = hooks
@@ -650,7 +679,7 @@ func (c *Client) resubscribe(cg ConsumerConfig) (*session, <-chan amqp.Delivery)
 		time.Sleep(c.reconnect.RetryInterval + time.Duration(rand.Intn(500))*time.Millisecond)
 	}
 
-	c.consumerStopped.Store(true)
+	c.stoppedConsumers.Add(1)
 	logger.NoCTX().Errorw("RabbitMQ consumer stopped, it could not be recovered", fields...)
 	return nil, nil
 }
@@ -811,12 +840,12 @@ func (c *Client) Close() {
 }
 
 // Ping get the status of connection with RabbitMQ.
-// It also fails with ErrConsumerStopped when the connection is open but a consumer was lost.
+// It also fails with ErrConsumerStopped when the connection is open but a consumer stopped.
 func (c *Client) Ping() error {
 	if c.conn == nil || c.conn.IsClosed() {
 		return amqp.ErrClosed
 	}
-	if c.consumerStopped.Load() {
+	if c.stoppedConsumers.Load() > 0 {
 		return ErrConsumerStopped
 	}
 	return nil
