@@ -934,19 +934,31 @@ func handleDelivery(d amqp.Delivery, c consumer) {
 	switch {
 	case err == nil:
 		if ackErr := d.Ack(false); ackErr != nil {
-			logger.NoCTX().Errorw("RabbitMQ ack failed", append(fields, "error", ackErr.Error())...)
+			logSettleFailure("RabbitMQ ack failed", ackErr, fields)
 		}
 	case errors.Is(err, ErrRequeue):
 		logger.NoCTX().Warnw("RabbitMQ message requeued", append(fields, "error", err.Error())...)
 		if nackErr := d.Nack(false, true); nackErr != nil {
-			logger.NoCTX().Errorw("RabbitMQ requeue failed", append(fields, "error", nackErr.Error())...)
+			logSettleFailure("RabbitMQ requeue failed", nackErr, fields)
 		}
 	default:
 		logger.NoCTX().Warnw("RabbitMQ message rejected", append(fields, "error", err.Error())...)
 		if nackErr := d.Nack(false, false); nackErr != nil {
-			logger.NoCTX().Errorw("RabbitMQ reject failed", append(fields, "error", nackErr.Error())...)
+			logSettleFailure("RabbitMQ reject failed", nackErr, fields)
 		}
 	}
+}
+
+// logSettleFailure logs an ack or nack that failed. A stale delivery (ErrStaleDelivery) is the
+// expected outcome for the message in flight when its channel was lost: the broker delivers it
+// again, so it is a warning. Any other failure is an error.
+func logSettleFailure(msg string, err error, fields []any) {
+	fields = append(fields, "error", err.Error())
+	if errors.Is(err, ErrStaleDelivery) {
+		logger.NoCTX().Warnw(msg+", the broker delivers the message again", fields...)
+		return
+	}
+	logger.NoCTX().Errorw(msg, fields...)
 }
 
 // logStateChanges logs the connection lifecycle (reconnecting, recovered, closed) reported by the driver.
